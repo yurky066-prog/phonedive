@@ -183,13 +183,16 @@ class GeminiLiveClient(
         lastActivityAt = SystemClock.uptimeMillis()
         modelBusy = true
         actionMode = false
-        pushScreenIfChanged(force = true)
-        send(JSONObject().put("clientContent", JSONObject()
+        val payload = JSONObject().put("clientContent", JSONObject()
             .put("turns", JSONArray().put(JSONObject()
                 .put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", text)))))
-            .put("turnComplete", true)).toString())
+            .put("turnComplete", true)).toString()
         onState(AgentState.THINKING, null)
+        scope.launch(Dispatchers.Main) {
+            if (setupReady && !closed) pushScreenNow(force = true)
+            if (!closed) send(payload)
+        }
     }
 
     override fun confirmTapped(yes: Boolean) { confirmBox?.complete(yes) }
@@ -665,7 +668,7 @@ class GeminiLiveClient(
                         onState(AgentState.ACTING, name)
                         when (name) {
                             "read_screen" -> {
-                                val obs = svc.screen.tree()
+                                val obs = svc.screen.tree(forceFresh = true)
                                 pushScreenNow(force = true, snapshot = obs)
                                 val sid = stampScreen(obs)
                                 "[Screen #$sid] App: ${obs.app} (${obs.pkg}), keyboard=${obs.keyboard}\n${obs.describe()}"
@@ -750,7 +753,7 @@ class GeminiLiveClient(
         if (health is ExecutionHealthVerdict.Paused) {
             return "Actions paused (${health.reason}). No commands ran."
         }
-        val initialObs = svc.screen.tree()
+        val initialObs = svc.screen.tree(forceFresh = true)
         parsed.firstNotNullOfOrNull { staleRefReason(it, initialObs) }?.let { reason ->
             pushScreenNow(force = true, snapshot = initialObs)
             val sid = stampScreen(initialObs)
@@ -824,12 +827,15 @@ class GeminiLiveClient(
             val orig = parsed[0].ref?.let { initialObs.element(it) } ?: parsed[0].text?.let { initialObs.findByLabel(it) }
             val freshEl = orig?.let { o -> after.element(o.id)?.takeIf { it.label == o.label && "disabled" !in it.flags } ?: after.findByLabel(o.label) }
             if (freshEl != null && !interrupted()) {
-                val retryCmd = Cmd("tap", ref = freshEl.id, raw = "tap #${freshEl.id}")
-                val retryOut = svc.executor.run(retryCmd, after)
-                if (retryOut.ok) {
-                    log += "auto-retry ${retryCmd.raw} -> ${retryOut.note}"
-                    svc.awaitIdle(quietMs = 180, maxMs = 900)
-                    after = svc.screen.tree(forceFresh = true)
+                delay(250)
+                after = svc.screen.tree(forceFresh = true)
+                if (after.fingerprint == initialObs.fingerprint && !interrupted()) {
+                    val retryCmd = Cmd("tap", ref = freshEl.id, raw = "tap #${freshEl.id}")
+                    if (svc.executor.tryAccessibilityClick(retryCmd, after)) {
+                        log += "auto-retry ${retryCmd.raw} -> node click"
+                        svc.awaitIdle(quietMs = 180, maxMs = 900)
+                        after = svc.screen.tree(forceFresh = true)
+                    }
                 }
             } else {
                 log += "verify: no visible or state change after tap"

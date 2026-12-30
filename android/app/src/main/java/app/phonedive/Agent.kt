@@ -945,7 +945,7 @@ class Agent(private val svc: AgentService) {
 
     /** Captures element table + crisp 960px Q78 screenshot (with Set-of-Marks when labels are sparse or stuck). */
     private suspend fun look(task: Task?, n: Int): Observation {
-        val obs = svc.screen.tree()
+        val obs = svc.screen.tree(forceFresh = task != null)
         val wantImage = when (prefs.screenshots) {
             "always" -> true
             "never" -> false
@@ -1076,7 +1076,7 @@ class Agent(private val svc: AgentService) {
         if (end == End.CONTINUE && informed && acted == 0) end = End.DONE
         if (end == End.CONTINUE && acted > 0) {
             svc.awaitIdle(quietMs = 190, maxMs = 1100)
-            val after = svc.screen.tree()
+            val after = svc.screen.tree(forceFresh = true)
             val diff = Observation.diff(obs, after)
             task.log += "screen -> $diff"
             task.stuck = if (!drewInTurn && svc.windowSerial == serial && after.fingerprint == obs.fingerprint) task.stuck + 1 else 0

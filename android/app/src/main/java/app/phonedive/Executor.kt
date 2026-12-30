@@ -131,7 +131,7 @@ class Executor(private val svc: AgentService) {
     private fun refreshPoint(cmd: Cmd, obs: Observation): Pair<Float, Float>? {
         if (svc.windowSerial != obs.windowSerial || svc.screen.activeWindowId() != obs.windowId) return null
         if (cmd.ref == null && cmd.nums.size == 2) {
-            if (cmd.nums.any { it !in 0..1000 }) return null
+            if (svc.contentSerial != obs.contentSerial || cmd.nums.any { it !in 0..1000 }) return null
             return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
         }
         val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return null
@@ -153,6 +153,17 @@ class Executor(private val svc: AgentService) {
         if (gap > 0) {
             delay(gap)
             if (refreshPoint(cmd, obs) != (x to y)) return Outcome(false, "target changed before gesture")
+        }
+        if (svc.overlay.closeAnswer()) delay(45)
+        if (cmd.verb == "tap" && (cmd.ref != null || !cmd.text.isNullOrBlank())) {
+            val el = if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())
+            val hit = obs.at(x, y)
+            if (el != null && hit != null && hit.id != el.id && hit.role != "text" && el.node.isClickable) {
+                if (el.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    svc.overlay.ripple(x, y)
+                    return Outcome(true, "tap done")
+                }
+            }
         }
         val ok = when (cmd.verb) {
             "long" -> stroke(x, y, x, y, 600)
@@ -190,6 +201,19 @@ class Executor(private val svc: AgentService) {
         val move = hold.continueStroke(Path().apply { moveTo(x1, y1); lineTo(x2, y2) }, 0, 380, false)
         val okMove = dispatch(GestureDescription.Builder().addStroke(move).build(), 380, x2, y2)
         return Outcome(okMove, if (okMove) "dragged" else "drag failed")
+    }
+
+    fun tryAccessibilityClick(cmd: Cmd, obs: Observation): Boolean {
+        if (cmd.verb != "tap") return false
+        val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return false
+        if (!el.node.refresh() || !el.node.isEnabled || !el.node.isVisibleToUser || !svc.screen.stillMatches(el)) return false
+        val target = clickable(el.node) ?: return false
+        val ok = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (ok) {
+            val r = Rect().also(target::getBoundsInScreen)
+            if (!r.isEmpty) svc.overlay.ripple(r.exactCenterX(), r.exactCenterY())
+        }
+        return ok
     }
 
     private fun clickable(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {

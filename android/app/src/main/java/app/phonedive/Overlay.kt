@@ -647,19 +647,29 @@ class Overlay(private val svc: AgentService) {
 
     suspend fun <T> hiddenWhile(block: suspend () -> T): T {
         if (!shown) return block()
-        canvasView.visibility = View.INVISIBLE
-        pill.visibility = View.INVISIBLE
-        delay(34)
+        val (ans, bar) = withContext(Dispatchers.Main) {
+            canvasView.visibility = View.INVISIBLE
+            pill.visibility = View.INVISIBLE
+            val a = answerCard?.also { it.visibility = View.INVISIBLE }
+            val b = commandBar?.also { it.visibility = View.INVISIBLE }
+            a to b
+        }
+        delay(50)
         try { return block() } finally {
-            canvasView.visibility = View.VISIBLE
-            pill.visibility = View.VISIBLE
+            withContext(Dispatchers.Main + kotlinx.coroutines.NonCancellable) {
+                canvasView.visibility = View.VISIBLE
+                pill.visibility = View.VISIBLE
+                ans?.let { if (it.isAttachedToWindow) it.visibility = View.VISIBLE }
+                bar?.let { if (it.isAttachedToWindow) it.visibility = View.VISIBLE }
+            }
         }
     }
 
     suspend fun passThrough(on: Boolean, x: Float = -1f, y: Float = -1f) {
-        withContext(Dispatchers.Main) {
-            val p = pillParams ?: return@withContext
-            if (!shown) return@withContext
+        val moved = withContext(Dispatchers.Main) {
+            val p = pillParams ?: return@withContext false
+            if (!shown) return@withContext false
+            var didMove = false
             p.flags = if (on) p.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else p.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             val margin = dp(16f)
             val at = IntArray(2).also(pill::getLocationOnScreen)
@@ -667,11 +677,18 @@ class Overlay(private val svc: AgentService) {
                 val h = svc.screen.size().second
                 val shift = (pill.height + dp(56f)).toInt()
                 p.y = if (p.y + shift + pill.height < h - dp(80f)) p.y + shift else p.y - shift
+                didMove = true
             }
             runCatching { wm.updateViewLayout(pill, p) }
+            for (v in listOfNotNull(answerCard, commandBar)) {
+                val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+                lp.flags = if (on) lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                runCatching { wm.updateViewLayout(v, lp) }
+            }
             canvasView.invalidate()
+            didMove
         }
-        if (on) delay(34)
+        if (on) delay(if (moved) 68L else 40L)
     }
 
     // ---- State & Visual Dispatch ----

@@ -79,6 +79,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
         }
     }
     private var sessionId = 0L
+    private var lastActiveWinId = -1
     var sessionOn = false
         private set
 
@@ -249,7 +250,10 @@ class AgentService : AccessibilityService(), Voice.Listener {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 windowSerial++
                 contentSerial++
-                if (::screen.isInitialized) screen.invalidateCache()
+                if (::screen.isInitialized) {
+                    screen.invalidateCache()
+                    lastActiveWinId = screen.activeWindowId()
+                }
                 if (sessionOn) {
                     agent.onWindowChanged()
                     scheduleBackgroundTreeRefresh()
@@ -259,6 +263,29 @@ class AgentService : AccessibilityService(), Voice.Listener {
                         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
                     }.getOrDefault(pkg)
                     memory.recordAppSwitch(pkg, label)
+                }
+            }
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                contentSerial++
+                if (::screen.isInitialized) {
+                    screen.invalidateCache()
+                    val activeId = screen.activeWindowId()
+                    if (activeId != -1 && lastActiveWinId != -1 && activeId != lastActiveWinId) {
+                        windowSerial++
+                        if (sessionOn) agent.onWindowChanged()
+                    } else if (sessionOn) {
+                        agent.onScreenMutated()
+                    }
+                    if (activeId != -1) lastActiveWinId = activeId
+                }
+                if (sessionOn) scheduleBackgroundTreeRefresh()
+            }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                contentSerial++
+                if (::screen.isInitialized) screen.invalidateCache()
+                if (sessionOn) {
+                    agent.onScreenMutated()
+                    scheduleBackgroundTreeRefresh()
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {

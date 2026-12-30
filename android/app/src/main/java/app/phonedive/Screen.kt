@@ -24,6 +24,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Region
 import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
@@ -247,14 +248,20 @@ class Screen(private val svc: AgentService) {
         val splitPanes = SplitState.panes(winBoxes, w, h)
         val splitPkgs = splitPanes.mapTo(HashSet()) { it.pkg }
 
-        val roots = ArrayList<AccessibilityNodeInfo>()
+        val roots = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
+        val occluded = Region()
         val activeWin = windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val activePkg = activeWin?.root?.packageName?.toString()
         if (activeWin != null) winId = activeWin.id
 
         for (win in windows.sortedByDescending { it.layer }) {
             when (win.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> { keyboard = true; continue }
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> {
+                    keyboard = true
+                    val kr = Rect().also(win::getBoundsInScreen)
+                    if (!kr.isEmpty) occluded.op(kr, Region.Op.UNION)
+                    continue
+                }
                 AccessibilityWindowInfo.TYPE_APPLICATION -> {}
                 AccessibilityWindowInfo.TYPE_SYSTEM -> {
                     val r = Rect().also(win::getBoundsInScreen)
@@ -271,13 +278,13 @@ class Screen(private val svc: AgentService) {
                 pkg = rPkg
                 if (winId < 0) winId = win.id
             }
-            roots += root
+            roots += root to Rect().also(win::getBoundsInScreen)
         }
         if (roots.isEmpty()) {
             svc.rootInActiveWindow?.let {
                 val rPkg = it.packageName?.toString().orEmpty()
                 if (rPkg != svc.packageName) {
-                    roots += it
+                    roots += it to screen
                     pkg = rPkg
                     winId = it.windowId
                     if (rPkg in sensitivePackages) sensitive = true
@@ -287,6 +294,7 @@ class Screen(private val svc: AgentService) {
 
         val seen = HashSet<String>()
         fun add(node: AccessibilityNodeInfo, r: Rect, role: String, label: String, value: String, flags: List<String>) {
+            if (occluded.contains(r.centerX(), r.centerY())) return
             if (label.isNotEmpty() && !seen.add(label + "@" + r.centerX() / 12 + "," + r.centerY() / 12)) return
             val vid = node.viewIdResourceName.orEmpty()
             val isPass = node.isPassword || EditorSecurity.isSensitiveInputType(
@@ -322,7 +330,10 @@ class Screen(private val svc: AgentService) {
                 for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, insideAction, depth + 1) }
             }
         }
-        for (root in roots) walk(root, false, 0)
+        for ((root, winRect) in roots) {
+            walk(root, false, 0)
+            if (!winRect.isEmpty) occluded.op(winRect, Region.Op.UNION)
+        }
         val candidate = Observation(
             pkg = pkg,
             app = appLabel(pkg),
@@ -350,9 +361,14 @@ class Screen(private val svc: AgentService) {
     }
 
     private suspend fun captureRawBitmap(allowSplit: Boolean, timeoutMs: Long, retryOnNull: Boolean): Bitmap? {
-        // 30 FPS zero-blink fast path when MediaProjection is active (works for ALL providers!).
+        // 30 FPS fast path when MediaProjection is active (hide overlay + match orientation).
         if (svc.projectionStream.isActive) {
-            svc.projectionStream.latestBitmap()?.let { return it }
+            val (w, h) = size()
+            val bmp = svc.overlay.hiddenWhile { svc.projectionStream.latestBitmap() }
+            if (bmp != null) {
+                if ((bmp.width >= bmp.height) == (w >= h)) return bmp
+                bmp.recycle()
+            }
         }
         var bmp: Bitmap? = null
         if (Build.VERSION.SDK_INT >= 34 && !allowSplit) {
@@ -473,10 +489,11 @@ class Screen(private val svc: AgentService) {
         val box = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.6f; color = 0xCCFF3B30.toInt() }
         val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = 0xE6111827.toInt() }
         val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 13f; isFakeBoldText = true }
-        var drawn = 0
-        for (e in obs.elements) {
-            if (e.role == "text" || e.role == "list") continue
-            if (++drawn > 55) break
+        val prioritized = UiTreePrioritizer.select(
+            obs.elements.filter { it.role != "text" && it.role != "list" },
+            55,
+        )
+        for (e in prioritized) {
             val l = e.bounds.left * sx; val t = e.bounds.top * sy; val r = e.bounds.right * sx; val b = e.bounds.bottom * sy
             canvas.drawRect(l, t, r, b, box)
             val tag = "#${e.id}"
