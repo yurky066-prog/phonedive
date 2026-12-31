@@ -505,9 +505,12 @@ class Agent(private val svc: AgentService) {
         scope.cancel()
     }
 
+    private fun fullSystemPrompt(): String =
+        Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode) + "\n" + Executor.SKYDIVE_COMMANDS_ADDENDUM.trim()
+
     fun warm() {
         planner = makePlanner()
-        scope.launch(Dispatchers.IO) { planner?.warm(Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode)) }
+        scope.launch(Dispatchers.IO) { planner?.warm(fullSystemPrompt()) }
     }
 
     private fun restState(): AgentState = when {
@@ -599,7 +602,7 @@ class Agent(private val svc: AgentService) {
         svc.overlay.state(restState())
     }
 
-    private fun setSpokenQuiet(quiet: Boolean) {
+    fun setSpokenQuiet(quiet: Boolean) {
         prefs.quietAfterActions = quiet
         prefs.muteAiVoice = quiet
         if (quiet) {
@@ -712,7 +715,7 @@ class Agent(private val svc: AgentService) {
                 val obs = svc.screen.tree()
                 svc.overlay.state(AgentState.ACTING)
                 for (line in lines) {
-                    val cmd = Grammar.parse(line) ?: continue
+                    val cmd = Grammar.parse(line) ?: Executor.parseExtraCmd(line) ?: continue
                     if (cmd.verb == "scroll") lastScroll = cmd.raw
                     if (cmd.verb == "clear") { svc.overlay.clearMarks(); continue }
                     val out = svc.executor.run(cmd, obs)
@@ -726,6 +729,48 @@ class Agent(private val svc: AgentService) {
             delay(160)
             if (!busy && reply == null) enterFollowUpIfSmart()
         }
+    }
+
+    /** Replays a saved SkillMacro inline for Gemini Live without launching a competing planner loop. */
+    suspend fun replayMacroInline(trigger: String): String {
+        val macro = svc.memory.matchMacro(trigger)
+            ?: return "No saved routine matched \"$trigger\"."
+        log("live macro replay '${macro.name}' (${macro.steps.size} steps)")
+        svc.overlay.detail(uiRes.getString(R.string.macro_detail_fmt, macro.name.take(14)))
+        for ((idx, step) in macro.steps.withIndex()) {
+            val obs = svc.screen.tree(forceFresh = true)
+            val cmd: Cmd? = when (step.verb) {
+                "open" -> Cmd("open", text = step.text, raw = "open \"${step.text}\"")
+                "back", "home", "enter" -> Cmd(step.verb, raw = step.verb)
+                "scroll" -> Cmd("scroll", word = step.word.ifEmpty { "down" }, raw = "scroll ${step.word}")
+                "tap", "long" -> {
+                    val el = svc.memory.resolveElement(step, obs)
+                    if (el != null) Cmd(step.verb, ref = el.id, raw = "${step.verb} #${el.id}")
+                    else if (step.label.isBlank() && step.viewId.isBlank() &&
+                        (step.pkg.isBlank() || step.pkg == obs.pkg) && step.gridX >= 0 && step.gridY >= 0) Cmd(step.verb, nums = listOf(step.gridX, step.gridY), raw = "${step.verb} ${step.gridX} ${step.gridY}")
+                    else null
+                }
+                "type" -> {
+                    val el = svc.memory.resolveElement(step, obs)
+                    if (el == null && (step.viewId.isNotBlank() || step.label.isNotBlank())) null
+                    else Cmd("type", ref = el?.id, text = step.text, raw = "type \"${step.text}\"")
+                }
+                else -> Executor.parseExtraCmd(step.verb)
+            }
+            if (cmd == null) {
+                return "Routine '${macro.name}' stopped at step ${idx + 1}/${macro.steps.size} because the target was not on screen. Inspect the screen and continue."
+            }
+            if (!prefs.yoloMode && Safety.risk(cmd, obs, svc) != null) {
+                return "Routine '${macro.name}' paused before risky step ${idx + 1} (${cmd.raw}). Run it via run_commands so the user can confirm."
+            }
+            val out = svc.executor.run(cmd, obs, allowSensitive = prefs.yoloMode)
+            if (!out.ok) {
+                return "Routine '${macro.name}' failed at step ${idx + 1} (${cmd.raw}): ${out.note}"
+            }
+            svc.awaitIdle(quietMs = 180, maxMs = 1200)
+        }
+        svc.memory.bumpRuns(macro)
+        return "Completed saved routine '${macro.name}' (${macro.steps.size} steps)."
     }
 
     /** Replays a learned SkillMacro semantically (0 LLM calls). Falls back to LLM if UI drifted. */
@@ -991,7 +1036,7 @@ class Agent(private val svc: AgentService) {
         val producer = launch(Dispatchers.IO) {
             val splitter = LineSplitter()
             try {
-                p.stream(Turn(task.id, Prompt.systemPrompt(prefs.provider, prefs.languageMode, prefs.yoloMode), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
+                p.stream(Turn(task.id, fullSystemPrompt(), Prompt.turn(task, obs, n, appNote, conversation.promptBlock()), obs.image, thinking = useThinking)) { chunk ->
                     if (tFirstText == 0L) tFirstText = SystemClock.uptimeMillis()
                     splitter.feed(chunk).forEach { lines.trySend(it) }
                 }
@@ -1015,7 +1060,7 @@ class Agent(private val svc: AgentService) {
         val voiceRequired = prefs.micMode == "live" && svc.voice.listening
         try {
             for (line in lines) {
-                val cmd = Grammar.parse(line)
+                val cmd = Grammar.parse(line) ?: Executor.parseExtraCmd(line)
                 if (cmd == null) { log("skip: $line"); continue }
                 if (cmd.mutating) {
                     val health = svc.checkExecutionHealth(voiceRequired = voiceRequired)
@@ -1168,7 +1213,7 @@ class Agent(private val svc: AgentService) {
                 }
             }
             "note" -> { task.notes += cmd.text ?: ""; return null }
-            "wait" -> { delay(cmd.nums.first().toLong().coerceIn(0, 3000)); task.log += cmd.raw; return null }
+            "wait" -> { delay((cmd.nums.firstOrNull() ?: 500).toLong().coerceIn(0, 5000)); task.log += cmd.raw; return null }
             "clear" -> { svc.overlay.clearMarks(); return null }
             "point" -> {
                 svc.executor.target(cmd, obs)?.let { (x, y) -> svc.overlay.mark(x, y, cmd.text) }
@@ -1401,6 +1446,7 @@ object Safety {
                 val num = cmd.text.orEmpty()
                 return "!" + res.getString(R.string.risk_call_fmt, num)
             }
+            "close_all" -> return "!" + res.getString(R.string.confirm_close_all_apps)
         }
         return null
     }

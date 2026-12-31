@@ -25,6 +25,9 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Region
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -54,6 +57,7 @@ class Outcome(val ok: Boolean, val note: String)
  */
 class Executor(private val svc: AgentService) {
     private var lastGestureEnd = 0L
+    @Volatile private var torchOn = false
     /** The field that PhoneDive changed last and its earlier text, for undo on Android 11 and 12. */
     private var lastEdit: Pair<AccessibilityNodeInfo, FieldText>? = null
     /** Where PhoneDive left the caret, for the rich web editors that always report it at the start. */
@@ -105,6 +109,32 @@ class Executor(private val svc: AgentService) {
         "list_apps" -> Outcome(true, svc.apps.formatListResponse(cmd.text.orEmpty(), limit = 25))
         "timer" -> Teleport.setTimer(svc, cmd.nums.firstOrNull() ?: 60, cmd.text)
         "alarm" -> Teleport.setAlarm(svc, cmd.nums.getOrNull(0) ?: 7, cmd.nums.getOrNull(1) ?: 0, cmd.text)
+        "calendar" -> Teleport.calendarDraft(svc, cmd.text.orEmpty())
+        "flashlight", "torch" -> setFlashlight(cmd.word ?: cmd.text ?: "toggle")
+        "media" -> mediaControl(cmd.word ?: cmd.text ?: "toggle")
+        "lock_screen", "lock" -> lockScreen()
+        "dismiss_notifications", "close_notifications" -> dismissNotifications()
+        "app_drawer", "drawer" -> Outcome(openAppDrawer(), "opened app drawer")
+        "close_app" -> closeCurrentApp()
+        "close_all" -> closeAllApps()
+        "split" -> {
+            val a = cmd.text.orEmpty().trim()
+            val b = cmd.word.orEmpty().trim()
+            if (a.isEmpty() || b.isEmpty()) Outcome(false, "split requires two app names")
+            else splitApps(a, b)
+        }
+        "pinch", "zoom" -> {
+            val dir = (cmd.word ?: cmd.text ?: "out").lowercase()
+            val zoomIn = if (cmd.verb == "zoom") dir != "out" else dir == "out"
+            val cx = cmd.nums.getOrNull(0) ?: 500
+            val cy = cmd.nums.getOrNull(1) ?: 500
+            pinch(zoomIn, cx, cy)
+        }
+        "wait" -> {
+            val ms = (cmd.nums.firstOrNull() ?: 500).toLong().coerceIn(0L, 5000L)
+            delay(ms)
+            Outcome(true, "waited ${ms}ms")
+        }
         "url" -> runCatching {
             svc.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cmd.text)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             Outcome(true, "opened link")
@@ -126,16 +156,24 @@ class Executor(private val svc: AgentService) {
         return null
     }
 
-    private fun findElementByLabel(query: String, obs: Observation): Element? = obs.findByLabel(query)
+    private fun findElementByLabel(query: String, obs: Observation): Element? =
+        obs.findByLabel(query) ?: (TargetResolver.resolve(
+            query = query,
+            candidates = obs.elements,
+            label = { it.label },
+            enabled = { "disabled" !in it.flags },
+            preferInteractive = { it.role != "text" },
+            allowSubstring = true,
+        ) as? TargetResolution.Unique)?.item
 
     private fun refreshPoint(cmd: Cmd, obs: Observation): Pair<Float, Float>? {
         if (svc.windowSerial != obs.windowSerial || svc.screen.activeWindowId() != obs.windowId) return null
         if (cmd.ref == null && cmd.nums.size == 2) {
-            if (svc.contentSerial != obs.contentSerial || cmd.nums.any { it !in 0..1000 }) return null
+            if (svc.scrollSerial != obs.scrollSerial || cmd.nums.any { it !in 0..1000 }) return null
             return obs.pxX(cmd.nums[0]) to obs.pxY(cmd.nums[1])
         }
-        val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return null
-        if (cmd.text != null && !el.label.trim().equals(cmd.text.trim(), true)) return null
+        val el = (if (cmd.ref != null) obs.element(cmd.ref) else findElementByLabel(cmd.text.orEmpty(), obs)) ?: return null
+        if (cmd.ref != null && cmd.text != null && !el.label.trim().equals(cmd.text.trim(), true)) return null
         if (!el.node.refresh() || !el.node.isEnabled || !el.node.isVisibleToUser) return null
         val bounds = Rect().also(el.node::getBoundsInScreen)
         if (bounds.isEmpty || !bounds.intersect(0, 0, obs.width, obs.height) || bounds != el.bounds) return null
@@ -156,7 +194,7 @@ class Executor(private val svc: AgentService) {
         }
         if (svc.overlay.closeAnswer()) delay(45)
         if (cmd.verb == "tap" && (cmd.ref != null || !cmd.text.isNullOrBlank())) {
-            val el = if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())
+            val el = if (cmd.ref != null) obs.element(cmd.ref) else findElementByLabel(cmd.text.orEmpty(), obs)
             val hit = obs.at(x, y)
             if (el != null && hit != null && hit.id != el.id && hit.role != "text" && el.node.isClickable) {
                 if (el.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
@@ -205,7 +243,7 @@ class Executor(private val svc: AgentService) {
 
     fun tryAccessibilityClick(cmd: Cmd, obs: Observation): Boolean {
         if (cmd.verb != "tap") return false
-        val el = (if (cmd.ref != null) obs.element(cmd.ref) else obs.findByLabel(cmd.text.orEmpty())) ?: return false
+        val el = (if (cmd.ref != null) obs.element(cmd.ref) else findElementByLabel(cmd.text.orEmpty(), obs)) ?: return false
         if (!el.node.refresh() || !el.node.isEnabled || !el.node.isVisibleToUser || !svc.screen.stillMatches(el)) return false
         val target = clickable(el.node) ?: return false
         val ok = target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -984,8 +1022,138 @@ class Executor(private val svc: AgentService) {
         if (!sent && cont.isActive) cont.resume(false)
     }
 
-    private companion object {
-        const val MIN_TAP_GAP_MS = 45L
-        const val MIN_DRAW_GAP_MS = 35L
+    fun setFlashlight(mode: String): Outcome = runCatching {
+        val cm = svc.getSystemService(CameraManager::class.java) ?: return Outcome(false, "camera manager unavailable")
+        val camId = cm.cameraIdList.firstOrNull { id ->
+            val chars = cm.getCameraCharacteristics(id)
+            chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: cm.cameraIdList.firstOrNull { id ->
+            cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: return Outcome(false, "no flashlight found")
+        val target = when (mode.lowercase().trim()) {
+            "on", "enable", "true", "1" -> true
+            "off", "disable", "false", "0" -> false
+            else -> !torchOn
+        }
+        cm.setTorchMode(camId, target)
+        torchOn = target
+        Outcome(true, if (target) "flashlight turned on" else "flashlight turned off")
+    }.getOrElse { Outcome(false, "flashlight failed: ${it.message ?: "unavailable"}") }
+
+    fun mediaControl(action: String): Outcome = runCatching {
+        val am = svc.getSystemService(AudioManager::class.java) ?: return Outcome(false, "audio manager unavailable")
+        val keyCode = when (action.lowercase().trim()) {
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+            "toggle", "play_pause", "playpause" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "next", "skip" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "prev", "previous", "back" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+            else -> return Outcome(false, "unknown media action \"$action\"")
+        }
+        val now = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        Outcome(true, "media $action sent")
+    }.getOrElse { Outcome(false, "media control failed") }
+
+    fun lockScreen(): Outcome = global(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "locked screen")
+
+    fun dismissNotifications(): Outcome = if (Build.VERSION.SDK_INT >= 31) {
+        global(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE, "closed notifications")
+    } else {
+        global(AccessibilityService.GLOBAL_ACTION_BACK, "closed notifications")
+    }
+
+    suspend fun pinch(zoomIn: Boolean, gridCx: Int = 500, gridCy: Int = 500): Outcome {
+        if (!svc.isDeviceInteractiveAndUnlocked()) return Outcome(false, "screen is locked or off")
+        val (w, h) = svc.screen.size()
+        val cx = (gridCx.coerceIn(150, 850) * (w - 1) / 1000f)
+        val cy = (gridCy.coerceIn(150, 850) * (h - 1) / 1000f)
+        val span = minOf(w, h)
+        val near = span * 0.08f
+        val far = span * 0.30f
+        val start = if (zoomIn) near else far
+        val end = if (zoomIn) far else near
+        fun clampX(v: Float) = v.coerceIn(2f, w - 3f)
+        fun clampY(v: Float) = v.coerceIn(2f, h - 3f)
+        val p1 = Path().apply {
+            moveTo(clampX(cx - start), clampY(cy - start * 0.35f))
+            lineTo(clampX(cx - end), clampY(cy - end * 0.35f))
+        }
+        val p2 = Path().apply {
+            moveTo(clampX(cx + start), clampY(cy + start * 0.35f))
+            lineTo(clampX(cx + end), clampY(cy + end * 0.35f))
+        }
+        val dur = 320L
+        val desc = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p1, 0, dur))
+            .addStroke(GestureDescription.StrokeDescription(p2, 0, dur))
+            .build()
+        val ok = dispatch(desc, dur, cx, cy)
+        return Outcome(ok, if (ok) (if (zoomIn) "zoomed in" else "zoomed out") else "zoom failed")
+    }
+
+    companion object {
+        private const val MIN_TAP_GAP_MS = 45L
+        private const val MIN_DRAW_GAP_MS = 35L
+        private val extraTokenRx = Regex("""\"([^\"]*)\"|'([^']*)'|(\S+)""")
+
+        const val SKYDIVE_COMMANDS_ADDENDUM = """
+Extra device & gesture commands (available in addition to standard commands):
+- Hardware & media: flashlight on|off|toggle | media play|pause|toggle|next|prev|stop | lock_screen | dismiss_notifications | app_drawer
+- Apps & calendar: close_app | close_all | split "App1" "App2" | calendar "Event title"
+- Gestures & timing: zoom in|out [CX CY] | pinch in|out [CX CY] | wait [MS]
+"""
+
+        fun parseExtraCmd(input: String): Cmd? {
+            val s = input.trim().trim('`').trim()
+                .replace('“', '"').replace('”', '"')
+            if (s.isEmpty() || s.startsWith("```")) return null
+            val rawTokens = extraTokenRx.findAll(s).map { m ->
+                val q1 = m.groups[1]?.value
+                val q2 = m.groups[2]?.value
+                val u = m.groups[3]?.value
+                (q1 ?: q2 ?: u.orEmpty()) to (q1 != null || q2 != null)
+            }.toList()
+            if (rawTokens.isEmpty()) return null
+            val verb = rawTokens[0].first.lowercase().trimEnd(':')
+            val args = rawTokens.drop(1)
+            return when (verb) {
+                "flashlight", "torch" -> {
+                    val mode = args.firstOrNull()?.first?.lowercase() ?: "toggle"
+                    if (mode in setOf("on", "off", "toggle", "enable", "disable")) Cmd("flashlight", word = mode, raw = s) else null
+                }
+                "media" -> {
+                    val act = args.firstOrNull()?.first?.lowercase() ?: "toggle"
+                    if (act in setOf("play", "pause", "toggle", "play_pause", "playpause", "next", "skip", "prev", "previous", "back", "stop")) Cmd("media", word = act, raw = s) else null
+                }
+                "lock_screen", "lock" -> if (args.isEmpty()) Cmd("lock_screen", raw = s) else null
+                "dismiss_notifications", "close_notifications" -> if (args.isEmpty()) Cmd("dismiss_notifications", raw = s) else null
+                "app_drawer", "drawer" -> if (args.isEmpty()) Cmd("app_drawer", raw = s) else null
+                "close_app" -> if (args.isEmpty()) Cmd("close_app", raw = s) else null
+                "close_all" -> if (args.isEmpty()) Cmd("close_all", raw = s) else null
+                "calendar" -> {
+                    val title = args.joinToString(" ") { it.first }.trim()
+                    if (title.isNotEmpty()) Cmd("calendar", text = title, raw = s) else null
+                }
+                "split", "split_apps" -> {
+                    val clean = args.filter { it.second || it.first != "->" && it.first.lowercase() != "and" }
+                    if (clean.size >= 2) Cmd("split", text = clean[0].first, word = clean[1].first, raw = s) else null
+                }
+                "zoom", "pinch" -> {
+                    val dir = args.firstOrNull()?.first?.lowercase()?.takeIf { it == "in" || it == "out" }
+                        ?: if (verb == "zoom") "in" else "out"
+                    val nums = args.mapNotNull { it.first.toIntOrNull() }
+                    Cmd(verb, word = dir, nums = nums.take(2), raw = s)
+                }
+                "wait" -> {
+                    val ms = args.firstOrNull()?.first?.toIntOrNull() ?: 500
+                    Cmd("wait", nums = listOf(ms), raw = s)
+                }
+                else -> null
+            }
+        }
     }
 }

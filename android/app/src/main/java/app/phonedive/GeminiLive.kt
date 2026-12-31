@@ -48,6 +48,7 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
@@ -98,6 +99,7 @@ class GeminiLiveClient(
     private var resumptionHandle: String? = null
     private var handleAt = 0L
     private var lastPromptTokens = 0
+    @Volatile private var includeSearch = true
 
     private var recorderJob: Job? = null
     private var watchdogJob: Job? = null
@@ -109,6 +111,8 @@ class GeminiLiveClient(
     private var trailingFrame: Job? = null
     private var lastFrameAt = 0L
     private var lastFrameFingerprint = 0
+    private var lastFrameWindowSerial = -1
+    private var lastFrameScrollSerial = -1
     private var screenSeq = 0
     private var lastObservedTree: Observation? = null
 
@@ -232,6 +236,8 @@ class GeminiLiveClient(
         val b64 = svc.screen.captureClean(maxDim = 768, quality = 75, somFor = if (svc.prefs.setOfMarks && snapshot != null) obs else null)
         if (b64 != null && !closed && sourceSocket == sockId && svc.windowSerial == obs.windowSerial && (force || toolsRunning == 0)) {
             lastFrameFingerprint = obs.fingerprint
+            lastFrameWindowSerial = obs.windowSerial
+            lastFrameScrollSerial = obs.scrollSerial
             send("{\"realtimeInput\":{\"video\":{\"mimeType\":\"image/jpeg\",\"data\":\"$b64\"}}}")
             b64.length * 3 / 4
         } else 0
@@ -293,6 +299,8 @@ class GeminiLiveClient(
         trailingFrame?.cancel()
         trailingFrame = null
         lastFrameFingerprint = 0
+        lastFrameWindowSerial = -1
+        lastFrameScrollSerial = -1
         sockId++ // Events of the old socket are ignored from now.
         setupReady = false
         userSpeaking = false
@@ -348,10 +356,14 @@ class GeminiLiveClient(
 
     private fun buildSetupFrame(): String {
         val behavior = if (reasoning == "MINIMAL") "BLOCKING" else "NON_BLOCKING"
+        val notesBlock = formatNotesForPrompt()
         val sys = LivePrompt.systemInstruction(ModelPromptProfile.GEMINI_LIVE, svc.prefs.quietAfterActions, svc.prefs.languageMode, svc.prefs.yoloMode) +
+            "\n\n" + Executor.SKYDIVE_COMMANDS_ADDENDUM.trim() +
+            "\nUse Google Search for live facts (weather, news, scores, prices) when available. Use device_control for flashlight/media/lock/calendar/split/close/zoom, local_tool for instant offline math/conversions/clock/battery, run_macro for saved routines, and user_notes to remember or recall user preferences." +
+            notesBlock +
             conversationContext().let { if (it.isEmpty()) "" else "\n\n$it" }
 
-        val tools = JSONArray().put(JSONObject().put("functionDeclarations", JSONArray()
+        val fnDecls = JSONArray()
             .put(JSONObject()
                 .put("name", "read_screen")
                 .put("description", LivePrompt.READ_SCREEN_DESC)
@@ -388,7 +400,50 @@ class GeminiLiveClient(
                     .put("properties", JSONObject()
                         .put("source", JSONObject().put("type", "STRING").put("description", "notifications | otp | clipboard")))
                     .put("required", JSONArray().put("source"))))
-        ))
+            .put(JSONObject()
+                .put("name", "device_control")
+                .put("description", "Run instant hardware, media, window, calendar, or two-finger zoom controls without opening Settings.")
+                .put("behavior", behavior)
+                .put("parameters", JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject()
+                        .put("action", JSONObject().put("type", "STRING").put("description", "One of: flashlight_on | flashlight_off | flashlight_toggle | media_play | media_pause | media_toggle | media_next | media_prev | media_stop | lock_screen | dismiss_notifications | app_drawer | close_app | close_all | split_apps | calendar | zoom_in | zoom_out"))
+                        .put("arg1", JSONObject().put("type", "STRING").put("description", "Optional first argument (event title for calendar, first app for split_apps, or center X 0-1000 for zoom)."))
+                        .put("arg2", JSONObject().put("type", "STRING").put("description", "Optional second argument (second app for split_apps, or center Y 0-1000 for zoom).")))
+                    .put("required", JSONArray().put("action"))))
+            .put(JSONObject()
+                .put("name", "local_tool")
+                .put("description", "0ms offline calculator, unit converter, world clock, battery, and storage tool.")
+                .put("behavior", behavior)
+                .put("parameters", JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject()
+                        .put("query", JSONObject().put("type", "STRING").put("description", "Natural-language query, e.g. '15% of 480', '5 km in miles', 'time in Tokyo', 'battery'.")))
+                    .put("required", JSONArray().put("query"))))
+            .put(JSONObject()
+                .put("name", "run_macro")
+                .put("description", "Replay a user's saved multi-step routine/macro by its spoken trigger phrase.")
+                .put("behavior", behavior)
+                .put("parameters", JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject()
+                        .put("trigger", JSONObject().put("type", "STRING").put("description", "Name or trigger phrase of the saved routine.")))
+                    .put("required", JSONArray().put("trigger"))))
+            .put(JSONObject()
+                .put("name", "user_notes")
+                .put("description", "Save, read, or delete persistent personal notes/preferences, or read the saved note for the current app.")
+                .put("behavior", behavior)
+                .put("parameters", JSONObject()
+                    .put("type", "OBJECT")
+                    .put("properties", JSONObject()
+                        .put("action", JSONObject().put("type", "STRING").put("description", "get_all | save | delete | app_note"))
+                        .put("key", JSONObject().put("type", "STRING").put("description", "Short label/key for save or delete (e.g. 'home_city', 'favorite_music_app')."))
+                        .put("value", JSONObject().put("type", "STRING").put("description", "Note value when action is save.")))
+                    .put("required", JSONArray().put("action"))))
+
+        val tools = JSONArray()
+        if (includeSearch) tools.put(JSONObject().put("googleSearch", JSONObject()))
+        tools.put(JSONObject().put("functionDeclarations", fnDecls))
 
         val silenceMs = svc.prefs.pauseMs.coerceIn(400, 1800)
         val vad = JSONObject()
@@ -534,7 +589,13 @@ class GeminiLiveClient(
                     onUserTranscript(text)
                     recorder.heard(text)
                     val box = confirmBox
-                    if (box != null && confirmHeardStart) spokenAnswer(text)?.let { box.complete(it) }
+                    if (box != null && confirmHeardStart) {
+                        spokenAnswer(text)?.let { box.complete(it) }
+                    } else if (box == null && (toolsRunning > 0 || modelBusy) && text.length <= 24 && QuickCommandMatcher.match(text) == QuickCommand.Stop) {
+                        intentRevision.incrementAndGet()
+                        stopPlayback()
+                        main.post { svc.agent.stopTask(spoken = true) }
+                    }
                 }
             }
             sc.optJSONObject("outputTranscription")?.optStringOrNull("text")?.takeIf { it.isNotEmpty() }?.let { piece ->
@@ -565,6 +626,11 @@ class GeminiLiveClient(
                 if (heard.isNotEmpty() && heard != userLogged) {
                     userLogged = heard
                     L.i(TAG, "live: user said: \"${heard.take(300)}\"")
+                    when (QuickCommandMatcher.match(heard)) {
+                        QuickCommand.Quiet -> main.post { svc.agent.setSpokenQuiet(true) }
+                        QuickCommand.Talk -> main.post { svc.agent.setSpokenQuiet(false) }
+                        else -> {}
+                    }
                 }
                 val said = agentTurn.toString().trim()
                 if (said.isNotEmpty()) {
@@ -605,7 +671,13 @@ class GeminiLiveClient(
             val active = micStreaming || modelBusy || toolsRunning > 0
             // The server refused the setup. The resume handle can be too old, so the next try starts a new session.
             // The system instruction still holds the conversation memory.
-            if (!setupReady) resumptionHandle = null
+            if (!setupReady) {
+                resumptionHandle = null
+                if (includeSearch && (detail.contains("googleSearch", true) || detail.contains("google_search", true) || detail.contains("tool", true) || detail.contains("invalid", true) || detail.contains("1007", true) || detail.contains("1008", true))) {
+                    includeSearch = false
+                    L.w(TAG, "live: retrying setup without googleSearch after: $detail")
+                }
+            }
             disconnect()
             if (detail.isEmpty() && !active) return
             L.w(TAG, "live: connection dropped: ${detail.ifEmpty { "closed by the server" }} (active=$active)")
@@ -632,9 +704,11 @@ class GeminiLiveClient(
         val calls = tc.optJSONArray("functionCalls") ?: return false
         for (i in 0 until calls.length()) {
             val c = calls.getJSONObject(i)
-            if (c.optString("name") != "run_commands") continue
+            val fn = c.optString("name")
+            if (fn == "device_control" || fn == "run_macro") return true
+            if (fn != "run_commands") continue
             val lines = c.optJSONObject("args")?.optString("commands").orEmpty().let(Grammar::splitCommands)
-            if (lines.any { line -> Grammar.parse(line)?.let { it.verb !in MARK_VERBS } == true }) return true
+            if (lines.any { line -> (Grammar.parse(line) ?: Executor.parseExtraCmd(line))?.let { it.verb !in MARK_VERBS } == true }) return true
         }
         return false
     }
@@ -680,6 +754,21 @@ class GeminiLiveClient(
                                 "clipboard" -> PhoneBrain.readClipboard(svc)
                                 else -> PhoneBrain.formatNotifications(12)
                             }
+                            "device_control" -> handleDeviceControl(
+                                action = args.optString("action"),
+                                arg1 = args.optString("arg1"),
+                                arg2 = args.optString("arg2"),
+                            ).also { recordTurn() }
+                            "local_tool" -> LocalTools.answer(svc, args.optString("query"))
+                                ?: "No instant offline tool matched that query."
+                            "run_macro" -> svc.agent.replayMacroInline(args.optString("trigger")).also {
+                                recordTurn()
+                            }
+                            "user_notes" -> handleUserNotes(
+                                action = args.optString("action"),
+                                key = args.optString("key"),
+                                value = args.optString("value"),
+                            )
                             "run_commands" -> runCommands(args.optString("commands"), callId = id).also {
                                 recordTurn()
                             }
@@ -712,6 +801,114 @@ class GeminiLiveClient(
         }
     }
 
+    private suspend fun handleDeviceControl(action: String, arg1: String, arg2: String): String {
+        val act = action.trim().lowercase()
+        val out = when (act) {
+            "flashlight_on" -> svc.executor.setFlashlight("on")
+            "flashlight_off" -> svc.executor.setFlashlight("off")
+            "flashlight_toggle" -> svc.executor.setFlashlight("toggle")
+            "media_play" -> svc.executor.mediaControl("play")
+            "media_pause" -> svc.executor.mediaControl("pause")
+            "media_toggle" -> svc.executor.mediaControl("toggle")
+            "media_next" -> svc.executor.mediaControl("next")
+            "media_prev" -> svc.executor.mediaControl("prev")
+            "media_stop" -> svc.executor.mediaControl("stop")
+            "lock_screen" -> svc.executor.lockScreen()
+            "dismiss_notifications" -> svc.executor.dismissNotifications()
+            "app_drawer" -> Outcome(svc.executor.openAppDrawer(), "opened app drawer")
+            "close_app" -> svc.executor.closeCurrentApp()
+            "close_all" -> {
+                if (!svc.prefs.yoloMode && !confirmRisk("!" + Strings.of(svc, svc.prefs).getString(R.string.confirm_close_all_apps))) {
+                    return "THE USER DECLINED closing all recent apps."
+                }
+                svc.executor.closeAllApps()
+            }
+            "split_apps" -> {
+                if (arg1.isBlank() || arg2.isBlank()) Outcome(false, "split_apps requires arg1 and arg2")
+                else svc.executor.splitApps(arg1.trim(), arg2.trim())
+            }
+            "calendar" -> {
+                if (arg1.isBlank()) Outcome(false, "calendar requires arg1 (event title)")
+                else Teleport.calendarDraft(svc, arg1.trim())
+            }
+            "zoom_in" -> svc.executor.pinch(true, arg1.trim().toIntOrNull() ?: 500, arg2.trim().toIntOrNull() ?: 500)
+            "zoom_out" -> svc.executor.pinch(false, arg1.trim().toIntOrNull() ?: 500, arg2.trim().toIntOrNull() ?: 500)
+            else -> Outcome(false, "unknown device_control action \"$action\"")
+        }
+        if (out.ok) recorder.did("device_control:$act")
+        return if (out.ok) out.note else "Failed: ${out.note}"
+    }
+
+    private fun notesFile(): File = File(svc.filesDir, "skydive_notes.json")
+
+    private fun readNotesJson(): JSONObject = runCatching {
+        val f = notesFile()
+        if (f.exists()) JSONObject(f.readText(Charsets.UTF_8)) else JSONObject()
+    }.getOrElse { JSONObject() }
+
+    private fun writeNotesJson(obj: JSONObject) {
+        runCatching { notesFile().writeText(obj.toString(2), Charsets.UTF_8) }
+    }
+
+    private fun formatNotesForPrompt(): String {
+        val obj = readNotesJson()
+        if (obj.length() == 0) return ""
+        val sb = StringBuilder("\n\nSaved user preferences & notes:\n")
+        val keys = obj.keys()
+        while (keys.hasNext() && sb.length < 900) {
+            val k = keys.next()
+            sb.append("- ").append(k).append(": ").append(obj.optString(k).take(160)).append('\n')
+        }
+        return sb.toString().trimEnd()
+    }
+
+    private fun handleUserNotes(action: String, key: String, value: String): String {
+        return when (action.trim().lowercase()) {
+            "get_all", "list" -> {
+                val obj = readNotesJson()
+                if (obj.length() == 0) "No saved user notes yet."
+                else buildString {
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        append(k).append(": ").append(obj.optString(k)).append('\n')
+                    }
+                }.trim()
+            }
+            "save", "set" -> {
+                val k = key.trim().take(60)
+                val v = value.trim().take(300)
+                if (k.isEmpty() || v.isEmpty()) "save requires non-empty key and value."
+                else {
+                    val obj = readNotesJson()
+                    if (!obj.has(k) && obj.length() >= 50) "Note limit reached (50). Delete an old note first."
+                    else {
+                        obj.put(k, v)
+                        writeNotesJson(obj)
+                        "Saved note '$k'."
+                    }
+                }
+            }
+            "delete", "remove" -> {
+                val k = key.trim()
+                if (k.isEmpty()) "delete requires key."
+                else {
+                    val obj = readNotesJson()
+                    if (obj.remove(k) != null) {
+                        writeNotesJson(obj)
+                        "Deleted note '$k'."
+                    } else "No note found for '$k'."
+                }
+            }
+            "app_note" -> {
+                val obs = svc.screen.tree()
+                val note = svc.memory.noteFor(obs.pkg, obs.app)
+                if (note.isNullOrBlank()) "No saved app note for ${obs.app}." else "Note for ${obs.app}: $note"
+            }
+            else -> "Unknown user_notes action \"$action\"."
+        }
+    }
+
     private fun stampScreen(obs: Observation): Int {
         screenSeq++
         lastObservedTree = obs
@@ -721,7 +918,7 @@ class GeminiLiveClient(
     /** Rejects `#N` actions when the screen already changed since the last element table sent to the model. */
     private fun staleRefReason(cmd: Cmd, live: Observation): String? {
         if (cmd.verb in setOf("tap", "double", "long", "swipe", "drag") && cmd.nums.isNotEmpty() &&
-            lastFrameFingerprint != live.fingerprint) return "the displayed image changed before the gesture"
+            (lastFrameWindowSerial != live.windowSerial || lastFrameScrollSerial != live.scrollSerial)) return "the window or scroll position changed before the gesture"
         val refs = listOfNotNull(cmd.ref, cmd.ref2)
         if (refs.isEmpty()) return null
         val old = lastObservedTree ?: return "read the screen before using element IDs"
@@ -738,7 +935,7 @@ class GeminiLiveClient(
         for (line in Grammar.splitCommands(raw)) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
-            val cmd = Grammar.parse(trimmed)
+            val cmd = Grammar.parse(trimmed) ?: Executor.parseExtraCmd(trimmed)
             if (cmd == null) {
                 log += "$trimmed -> NOT RUN: invalid command syntax. Use valid grammar (e.g. open \"App\", tap #3, type \"text\", key clear, back, home)."
             } else {
@@ -788,6 +985,20 @@ class GeminiLiveClient(
                     log += "${cmd.raw} -> box drawn"
                 }
                 "clear" -> { svc.overlay.clearMarks(); log += "cleared" }
+                "wait" -> {
+                    val ms = (cmd.nums.firstOrNull() ?: 500).toLong().coerceIn(0L, 5000L)
+                    delay(ms)
+                    log += "wait $ms -> waited"
+                }
+                "draw" -> {
+                    val widthDp = cmd.nums.firstOrNull()?.toFloat()?.coerceIn(1f, 16f) ?: 4f
+                    val coords = cmd.nums.drop(1)
+                    if (coords.size >= 4 && coords.size % 2 == 0) {
+                        val px = FloatArray(coords.size) { i -> if (i % 2 == 0) currentObs.pxX(coords[i]) else currentObs.pxY(coords[i]) }
+                        svc.overlay.inkStroke(cmd.word ?: "blue", widthDp, px)
+                    }
+                    log += "draw -> stroked"
+                }
                 else -> {
                     val yolo = svc.prefs.yoloMode
                     val risk = if (yolo) null else Safety.risk(cmd, currentObs, svc)
@@ -992,6 +1203,6 @@ class GeminiLiveClient(
         private const val MAX_RETRIES = 2
         private const val MAX_PENDING = 80
         private val SILENT_FRAME_PCM = Base64.encodeToString(ByteArray(3200), Base64.NO_WRAP)
-        private val MARK_VERBS = setOf("point", "arrow", "box", "clear")
+        private val MARK_VERBS = setOf("point", "arrow", "box", "clear", "draw")
     }
 }

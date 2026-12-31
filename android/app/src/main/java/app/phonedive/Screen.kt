@@ -78,6 +78,7 @@ class Observation(
     val splitPanes: List<WindowBox> = emptyList(),
     var screenRevision: Int = 0,
     val contentSerial: Int = 0,
+    val scrollSerial: Int = 0,
 ) {
     var image: String? = null
     var somAnnotated: Boolean = false
@@ -218,6 +219,7 @@ class Screen(private val svc: AgentService) {
             if (cached != null &&
                 cached.windowSerial == svc.windowSerial &&
                 cached.contentSerial == svc.contentSerial &&
+                cached.scrollSerial == svc.scrollSerial &&
                 now - cached.takenAt < 250L
             ) {
                 return cached
@@ -248,7 +250,7 @@ class Screen(private val svc: AgentService) {
         val splitPanes = SplitState.panes(winBoxes, w, h)
         val splitPkgs = splitPanes.mapTo(HashSet()) { it.pkg }
 
-        val roots = ArrayList<Pair<AccessibilityNodeInfo, Rect>>()
+        val roots = ArrayList<Triple<AccessibilityNodeInfo, Rect, Boolean>>()
         val occluded = Region()
         val activeWin = windows.firstOrNull { it.isActive && it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
         val activePkg = activeWin?.root?.packageName?.toString()
@@ -278,13 +280,14 @@ class Screen(private val svc: AgentService) {
                 pkg = rPkg
                 if (winId < 0) winId = win.id
             }
-            roots += root to Rect().also(win::getBoundsInScreen)
+            val canOcclude = win.type != AccessibilityWindowInfo.TYPE_SYSTEM || win.isActive || win.isFocused
+            roots += Triple(root, Rect().also(win::getBoundsInScreen), canOcclude)
         }
         if (roots.isEmpty()) {
             svc.rootInActiveWindow?.let {
                 val rPkg = it.packageName?.toString().orEmpty()
                 if (rPkg != svc.packageName) {
-                    roots += it to screen
+                    roots += Triple(it, screen, false)
                     pkg = rPkg
                     winId = it.windowId
                     if (rPkg in sensitivePackages) sensitive = true
@@ -330,9 +333,10 @@ class Screen(private val svc: AgentService) {
                 for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, insideAction, depth + 1) }
             }
         }
-        for ((root, winRect) in roots) {
+        for ((root, winRect, canOcclude) in roots) {
+            val beforeCount = out.size
             walk(root, false, 0)
-            if (!winRect.isEmpty) occluded.op(winRect, Region.Op.UNION)
+            if (canOcclude && out.size > beforeCount && !winRect.isEmpty) occluded.op(winRect, Region.Op.UNION)
         }
         val candidate = Observation(
             pkg = pkg,
@@ -347,6 +351,7 @@ class Screen(private val svc: AgentService) {
             splitPanes = splitPanes,
             screenRevision = 0,
             contentSerial = svc.contentSerial,
+            scrollSerial = svc.scrollSerial,
         )
         val prev = cachedTree
         val sameVisualTree = prev != null &&
@@ -361,10 +366,10 @@ class Screen(private val svc: AgentService) {
     }
 
     private suspend fun captureRawBitmap(allowSplit: Boolean, timeoutMs: Long, retryOnNull: Boolean): Bitmap? {
-        // 30 FPS fast path when MediaProjection is active (hide overlay + match orientation).
+        // 30 FPS zero-blink fast path when MediaProjection is active (skip only if orientation mismatches).
         if (svc.projectionStream.isActive) {
             val (w, h) = size()
-            val bmp = svc.overlay.hiddenWhile { svc.projectionStream.latestBitmap() }
+            val bmp = svc.projectionStream.latestBitmap()
             if (bmp != null) {
                 if ((bmp.width >= bmp.height) == (w >= h)) return bmp
                 bmp.recycle()

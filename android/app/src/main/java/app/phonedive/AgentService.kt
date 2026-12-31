@@ -66,6 +66,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
     @Volatile var lastEventAt = 0L
     @Volatile var windowSerial = 0
     @Volatile var contentSerial = 0
+    @Volatile var scrollSerial = 0
     @Volatile var ownTouchUntil = 0L
     @Volatile var micHealthy = true
     @Volatile var voiceSessionActive = false
@@ -250,6 +251,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 windowSerial++
                 contentSerial++
+                scrollSerial++
                 if (::screen.isInitialized) {
                     screen.invalidateCache()
                     lastActiveWinId = screen.activeWindowId()
@@ -267,6 +269,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 contentSerial++
+                scrollSerial++
                 if (::screen.isInitialized) {
                     screen.invalidateCache()
                     val activeId = screen.activeWindowId()
@@ -282,6 +285,7 @@ class AgentService : AccessibilityService(), Voice.Listener {
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 contentSerial++
+                scrollSerial++
                 if (::screen.isInitialized) screen.invalidateCache()
                 if (sessionOn) {
                     agent.onScreenMutated()
